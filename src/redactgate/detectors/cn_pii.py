@@ -26,6 +26,12 @@ The public surface is :func:`detect` (a string -> ``list[Detection]``) and
 ``col`` for ``redactgate scan``). Both honour a :class:`~redactgate.rules.Ruleset`
 so disabled types, the allowlist, and per-type confidence thresholds are applied
 in one place. The recognizers are also importable individually for reuse.
+
+Digits may be spelled full-width (U+FF10-U+FF19), the form a Chinese IME or a
+copy-paste from Word / WeChat produces. Those are canonicalised to ASCII once,
+inside :func:`detect`, before any recognizer runs (see
+:func:`_canonicalize_digits`); the mapping is length-preserving, so a full-width
+value is reported at the same offsets as its ASCII spelling.
 """
 
 from __future__ import annotations
@@ -63,8 +69,11 @@ class Detection:
     Attributes:
         type: one of :data:`~redactgate.rules.DETECTOR_TYPES`.
         start: byte/char offset of the match start in the scanned buffer.
-        end: offset one past the last matched char (so ``text[start:end]`` is raw).
-        raw: the exact matched substring.
+        end: offset one past the last matched char (so ``text[start:end]`` is the
+            matched span).
+        raw: the matched substring in canonical form: digits are ASCII even when
+            the source spelled them full-width (the offsets still index the
+            original buffer).
         checksum_valid: True if a checksum gate confirmed the value (always True
             for types whose only signal is a checksum; may be False for
             number-plan-only types like ``phone`` / ``intranet_domain`` where the
@@ -406,6 +415,27 @@ def _active_recognizers(
             yield recognizer
 
 
+# Full-width digits U+FF10-U+FF19 -> ASCII 0-9 (one char for one char).
+_FULLWIDTH_DIGIT_TABLE = str.maketrans("０１２３４５６７８９", "0123456789")
+
+
+def _canonicalize_digits(text: str) -> str:
+    """Map full-width digits to ASCII, preserving every offset.
+
+    ``\\d`` matches full-width digits, but every literal that completes a
+    recognizer is ASCII: the 身份证 check class ``[0-9Xx]``, the 手机号 prefix
+    ``1[3-9]``, the USCC alphabet. A value pasted full-width therefore either
+    produced no candidate at all or one whose checksum failed and was dropped, so
+    nothing was flagged and ``mask`` egressed the raw value while reporting a
+    clean run. Canonicalising once, before matching, re-enables those literals.
+
+    The translation is 1:1 in length, so offsets into the returned string index
+    the original buffer unchanged; line/column reporting and mask geometry stay
+    correct.
+    """
+    return text.translate(_FULLWIDTH_DIGIT_TABLE)
+
+
 def detect(text: str, ruleset: Ruleset | None = None) -> list[Detection]:
     """Find every enabled, above-threshold, non-allowlisted PII hit in ``text``.
 
@@ -413,6 +443,11 @@ def detect(text: str, ruleset: Ruleset | None = None) -> list[Detection]:
     confidence must clear the per-type threshold, and the raw value must not be
     allowlisted. Results are sorted by start offset so callers (the redactor, the
     scanner) get them in document order.
+
+    Recognition runs on the digit-canonical buffer (:func:`_canonicalize_digits`),
+    so a value spelled with full-width digits is detected exactly like its ASCII
+    spelling. The translation is length-preserving: ``start`` / ``end`` still
+    index ``text`` and ``Detection.raw`` is the canonical (ASCII-digit) value.
 
     Args:
         text: the buffer to scan (a source file, a diff hunk, an outbound chunk).
@@ -422,9 +457,10 @@ def detect(text: str, ruleset: Ruleset | None = None) -> list[Detection]:
         Detections in ascending ``start`` order.
     """
     rules = ruleset if ruleset is not None else load_default_ruleset()
+    canonical = _canonicalize_digits(text)
     hits: list[Detection] = []
     for recognizer in _active_recognizers(rules):
-        for detection in recognizer.find(text):
+        for detection in recognizer.find(canonical):
             if rules.is_allowlisted(detection.raw):
                 continue
             if detection.confidence < rules.threshold_for(detection.type):

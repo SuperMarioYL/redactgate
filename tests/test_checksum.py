@@ -11,8 +11,12 @@ pin both halves of that contract.
 
 from __future__ import annotations
 
-import pytest
+import json
 
+import pytest
+from click.testing import CliRunner, Result
+
+from redactgate.cli import cli
 from redactgate.detectors import (
     detect,
     is_valid_bank_card,
@@ -22,6 +26,7 @@ from redactgate.detectors import (
     scan_text,
 )
 from redactgate.detectors.cn_pii import INTRANET_SUFFIXES
+from redactgate.redactor import redact_text
 
 # --------------------------------------------------------------------------- #
 # Synthetic fixtures — all fabricated by the algorithm, none real.
@@ -271,3 +276,175 @@ def test_allowlisted_value_not_reported() -> None:
     # The bundled default allowlists 'example.internal'.
     text = 'doc_host = "example.internal"'
     assert [d for d in detect(text) if d.type == "intranet_domain"] == []
+
+
+# --------------------------------------------------------------------------- #
+# fix-fullwidth-digit-pii-bypass — full-width digits are the same value.
+#
+# A Chinese IME / Word / WeChat copy-paste spells digits full-width
+# (U+FF10-U+FF19). Before the fix the recognizers matched no candidate (or a
+# candidate whose checksum was computed on the wrong codepoints and dropped), so
+# `mask` reported "masked 0 field(s)", exited 0 and wrote the value out raw.
+# The fix canonicalises digits once at the detection boundary; these tests pin
+# that full-width and ASCII spellings behave identically, that the checksum
+# gates still reject near-misses, and that offsets/line/col do not move.
+# --------------------------------------------------------------------------- #
+
+#: ASCII -> full-width digit translation, the spelling a Chinese IME produces.
+_TO_FULLWIDTH = str.maketrans("0123456789", "０１２３４５６７８９")
+
+
+def _fullwidth(value: str) -> str:
+    """Spell ``value`` with full-width digits (ASCII letters are left alone)."""
+    return value.translate(_TO_FULLWIDTH)
+
+
+# One synthetic, checksum-valid value per digit-bearing recognizer.
+FULLWIDTH_VALUES = [
+    ("id_card", "110101199003078515"),
+    ("phone", "13800138000"),
+    ("bank_card", "6222021000112230"),
+    ("uscc", "91110108MA01ABCD1E"),
+]
+
+
+@pytest.mark.parametrize("detector_type,value", FULLWIDTH_VALUES)
+def test_fullwidth_digits_detected(detector_type: str, value: str) -> None:
+    spelled = _fullwidth(value)
+    text = f'field = "{spelled}"'
+    hits = [d for d in detect(text) if d.type == detector_type]
+
+    assert len(hits) == 1
+    hit = hits[0]
+    # Recognition is canonical: the reported value is the ASCII spelling...
+    assert hit.raw == value
+    # ...while the offsets still index the original, full-width buffer 1:1.
+    assert text[hit.start:hit.end] == spelled
+    # phone's only signal is the number plan; the others are checksum-confirmed.
+    assert hit.checksum_valid is (detector_type != "phone")
+
+
+@pytest.mark.parametrize("detector_type,value", FULLWIDTH_VALUES)
+def test_redact_text_masks_fullwidth_digits(detector_type: str, value: str) -> None:
+    spelled = _fullwidth(value)
+    result = redact_text(f'field = "{spelled}"')
+
+    assert [r.type for r in result.redactions] == [detector_type]
+    # Neither the full-width spelling nor its canonical form survives raw, and
+    # the replacement is a genuine mask (not a pass-through).
+    assert spelled not in result.text
+    assert value not in result.text
+    assert "*" in result.text
+    assert not any(ch in "０１２３４５６７８９" for ch in result.text)
+
+
+def test_fullwidth_id_card_failing_gb11643_not_detected() -> None:
+    # Same body as a valid 身份证, wrong check digit -> the checksum gate holds.
+    text = f'id = "{_fullwidth("110101199003078514")}"'
+    assert [d for d in detect(text) if d.type == "id_card"] == []
+
+
+def test_fullwidth_bank_card_failing_luhn_not_detected() -> None:
+    text = f'card = "{_fullwidth("6222021000112231")}"'
+    assert [d for d in detect(text) if d.type == "bank_card"] == []
+
+
+def test_fullwidth_id_card_does_not_masquerade_as_bank_card() -> None:
+    # Canonicalisation must not turn the 18-digit id_card into a bank card: the
+    # same digits fail Luhn, so only the GB 11643 hit is reported.
+    text = f'id = "{_fullwidth("110101199003078515")}"'
+    assert {d.type for d in detect(text)} == {"id_card"}
+
+
+def test_fullwidth_hit_position_matches_ascii_spelling() -> None:
+    prefix = "first line\nsecond line: id="
+    ascii_hits = scan_text(prefix + "110101199003078515")
+    fullwidth_hits = scan_text(prefix + _fullwidth("110101199003078515"))
+
+    assert [(d.type, d.line, d.col) for d in fullwidth_hits] == [
+        (d.type, d.line, d.col) for d in ascii_hits
+    ]
+    assert fullwidth_hits[0].line == 2
+
+
+def test_luhn_valid_accepts_fullwidth_digits() -> None:
+    # The validator must agree with the recognizer charset: ``\d`` and
+    # ``int()`` both accept full-width decimal digits.
+    assert luhn_valid(_fullwidth("79927398713")) is True
+    assert luhn_valid(_fullwidth("79927398710")) is False
+    assert is_valid_bank_card(_fullwidth("6222021000112230")) is True
+
+
+def _scan_json_records(result: Result) -> list[dict]:
+    """Parse the JSON lines `scan --json` wrote to the command's output."""
+    return [
+        json.loads(line) for line in result.output.splitlines() if line.startswith("{")
+    ]
+
+
+def test_scan_json_reports_fullwidth_file(tmp_path) -> None:
+    path = tmp_path / "fullwidth.txt"
+    path.write_text(
+        "".join(
+            f'line{index} = "{_fullwidth(value)}"\n'
+            for index, (_type, value) in enumerate(FULLWIDTH_VALUES, start=1)
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(cli, ["scan", "--json", str(path)])
+
+    assert result.exit_code == 1
+    records = _scan_json_records(result)
+    assert [r["type"] for r in records] == [
+        "id_card",
+        "phone",
+        "bank_card",
+        "uscc",
+    ]
+    assert [r["line"] for r in records] == [1, 2, 3, 4]
+
+
+def _mixed_ascii_and_fullwidth_text() -> str:
+    """Four ASCII lines followed by the same four values spelled full-width."""
+    ascii_lines = [
+        f'a{index} = "{value}"'
+        for index, (_type, value) in enumerate(FULLWIDTH_VALUES, start=1)
+    ]
+    fullwidth_lines = [
+        f'b{index} = "{_fullwidth(value)}"'
+        for index, (_type, value) in enumerate(FULLWIDTH_VALUES, start=1)
+    ]
+    return "\n".join(ascii_lines + fullwidth_lines) + "\n"
+
+
+def test_scan_json_mixed_ascii_and_fullwidth_emits_eight_hits(tmp_path) -> None:
+    path = tmp_path / "mixed.txt"
+    path.write_text(_mixed_ascii_and_fullwidth_text(), encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["scan", "--json", str(path)])
+
+    assert result.exit_code == 1
+    assert len(_scan_json_records(result)) == 8
+
+
+def test_mask_masks_all_eight_mixed_spellings() -> None:
+    result = CliRunner().invoke(cli, ["mask"], input=_mixed_ascii_and_fullwidth_text())
+
+    assert result.exit_code == 0
+    assert "masked 8 field(s)" in result.output
+    for _type, value in FULLWIDTH_VALUES:
+        assert value not in result.output
+        assert _fullwidth(value) not in result.output
+
+
+def test_ascii_control_rendering_unchanged() -> None:
+    # The ASCII path must stay byte-identical to v0.10.0: same partial mask.
+    result = redact_text('id = "110101199003078515"')
+    assert result.text == 'id = "1101**********8515"'
+
+    cli_result = CliRunner().invoke(cli, ["mask"], input='id = "110101199003078515"\n')
+    assert cli_result.exit_code == 0
+    assert 'id = "1101**********8515"' in cli_result.output
+    assert "masked 1 field(s)" in cli_result.output
+

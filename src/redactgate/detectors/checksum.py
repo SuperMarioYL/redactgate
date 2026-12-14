@@ -89,12 +89,16 @@ def luhn_valid(value: str) -> bool:
     Returns:
         True iff ``value`` is non-empty, all digits, and the mod-10 sum is 0.
     """
-    if not value or not value.isdigit():
+    # ``isdecimal`` (not ``isdigit``) is exactly the set ``int`` can parse: it
+    # accepts the full-width digits a Chinese IME produces, matching ``\d``, while
+    # rejecting ``isdigit``-only characters such as superscripts (whose ``int``
+    # would raise instead of failing the gate).
+    if not value or not value.isdecimal():
         return False
     total = 0
     # Walk right-to-left; double every second digit (the 2nd, 4th, ... from end).
     for index, ch in enumerate(reversed(value)):
-        digit = ord(ch) - 48  # faster, branch-free int(ch) for a known-digit char
+        digit = int(ch)
         if index % 2 == 1:
             digit *= 2
             if digit > 9:
