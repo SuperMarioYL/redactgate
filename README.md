@@ -9,7 +9,7 @@
 
 **识别文本中的中国标识符、手机号和内网域名模式，按规则掩码或阻断，并可记录审计。**
 
-`v0.10.0` · `Python 3.12+` · [Apache-2.0](LICENSE)
+`v0.11.0` · `Python 3.12+` · [Apache-2.0](LICENSE)
 
 [Website](https://redactgate.lei6393.com) · [Demo record](docs/demo-results.json)
 
@@ -56,7 +56,7 @@ python -m redactgate.cli mask --rules examples/presentation-block.yaml < example
 
 ## 使用
 
-scan FILE --json 输出位置、类型和规则分值；有命中退出 1。scan 退出码：0 表示读取正常且无命中，1 表示发现命中，3 表示有文件无法完整解码（例如 BOM-less UTF-16）——此时不会输出"no CN-PII detected"，而是给出告警。mask 从 stdin 读取，--style 选择掩码形式，--report 将统计写入 stderr，--audit 可记录 JSONL。默认 partial 保留头尾字符，不能当作完整匿名化。
+scan FILE --json 输出位置、类型和规则分值；有命中退出 1。scan 退出码：0 表示读取正常且无命中，1 表示发现命中（有命中时优先于 3），3 表示没有命中但有文件未能完整解码（例如无 BOM 的 UTF-16）——此时不会输出"no CN-PII detected"，而是给出告警。mask 从 stdin 读取，--style 选择掩码形式，--report 将统计写入 stderr，--audit 可记录 JSONL。默认 partial 保留头尾字符，不能当作完整匿名化。
 
 ## 实际 Demo
 

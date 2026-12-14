@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-14
+
+### Fixed
+
+- **A `policy: block` hit that overlaps another detection still blocks egress.**
+  `redact_detections` read the egress action from the collapsed overlap
+  cluster's dominant type only, so a block-policy detection absorbed by a
+  higher-confidence recognizer — or by a user `custom_patterns` entry that wins
+  the cluster — lost its BLOCK. The masked value then left the process: `mask`
+  exited 0 with the bytes on stdout, the gateway called forward instead of
+  returning 403, and the audit log recorded `action=mask`. Block is now resolved
+  over every member of the cluster (the cluster's type, label, checksum status
+  and confidence stay the dominant detection's), so a block-policy hit stops
+  egress even when it is not the dominant span, and the audit entry records
+  `action=block`. Mask-policy-only overlaps keep their single whole-span
+  redaction.
+
+- **A `Transfer-Encoding: chunked` request body is decoded before redaction.**
+  The gateway framed request bodies from `Content-Length` only, so a chunked
+  body (what `httpx` sends for a streamed request) was read as empty, forwarded
+  unredacted, never audited and never delivered — while the client still
+  received the upstream's 200. The body is now read according to its framing:
+  chunked coding is decoded before masking, malformed framing returns 400 and an
+  unsupported coding returns 501 (forward is not called and no audit entry is
+  written), and `transfer-encoding` is stripped from the forwarded headers
+  because httpx re-frames the body it is given. Content-Length requests behave
+  exactly as before.
+
+- **The audit log keeps every record on its own line.** The audit sink opened
+  the file in append mode and assumed it already ended with a newline, so
+  appending to a log whose last write had flushed a record body but not its
+  terminator (an interruption, a killed process, a copied log) fused the new
+  record onto the partial line: both became one non-JSON line, `read_entries`
+  dropped it, and `report` printed a clean empty log. A torn tail is now
+  terminated before the first append, and each record plus its `"\n"` is
+  written in a single call.
+
+- **Full-width-digit spellings of CN PII are detected and masked.** Full-width
+  digits (U+FF10-U+FF19), the form a Chinese IME or a Word/WeChat copy-paste
+  produces, matched `\d` but not the ASCII literals that complete each
+  recognizer (the 身份证 check class, the 手机号 `1[3-9]` prefix, the USCC
+  alphabet), and Luhn used `ord(ch) - 48`. Those values were not detected at
+  all: `mask` reported "masked 0 field(s)", exited 0 and wrote them to stdout
+  byte-for-byte. Digits are now canonicalised once, length-preservingly, at
+  the detection boundary, so a full-width 身份证/手机号/银行卡/统一社会信用代码 is
+  detected, masked and audited like its ASCII spelling at the same offsets and
+  line/column, and the checksum gates reject invalid values as before.
+
+- **A truncated upstream SSE body is no longer reported as a complete
+  response.** The handler flushed the upstream status and headers first, then
+  wrote the chunked terminator `0\r\n\r\n` unconditionally in its `finally`, so
+  an upstream that stalled or closed mid-body produced a framing-complete,
+  successful 200 for a truncated answer (a direct client raises
+  `IncompleteRead` in the same scenario). The terminating chunk is now written
+  only after the upstream stream was exhausted; on an error the upstream stream
+  is closed, no terminator is fabricated, and the client sees an incomplete
+  chunked message. The complete-SSE path, the pre-header 502, and the
+  client-disconnect stream release are unchanged.
+
+- **`scan` no longer reports a clean verdict for a file it could not decode.**
+  Files were read as UTF-8 with `errors="replace"`, so a UTF-16 file (PowerShell
+  redirect output, a Windows export) turned each digit run into unmatchable
+  text and `scan` printed "✓ <path>: no CN-PII detected." and exited 0 — a
+  false all-clear for a CI hook gating on the exit code. Decoding is now
+  BOM-aware (UTF-8/UTF-16/UTF-32) with a strict-UTF-8 fallback, and a file whose
+  text still carries U+FFFD or NUL bytes is treated as scanned with decoding
+  loss: no "no CN-PII detected" line, one stderr warning naming the path, and
+  exit 3 when no hits were found (exit 1 keeps precedence). Both README locales
+  now document scan exit codes 0/1/3.
+
+- **An unknown `custom_patterns` `checksum` label is rejected at ruleset load.**
+  The loader stored any string unchecked while the recognizer dispatch silently
+  fell back to a regex-only recognizer, so a typo such as `checksum: ID_CARD`
+  silently dropped the user-declared checksum gate and over-redacted arbitrary
+  business text. The label set (`id_card`/`bank_card`/`uscc`) is now validated
+  with the other ruleset enums — `load_ruleset` raises the documented
+  `RulesError` and the CLI prints `error: ...` with exit 2 — and
+  `rules.CHECKSUM_LABELS` is the single definition the recognizer dispatch keys
+  from. A pattern with no `checksum` key still yields a regex-only recognizer.
+
 ## [0.10.0] - 2026-11-07
 
 ### Fixed
@@ -293,7 +373,8 @@ First public release.
   are enabled, the masking style, and an allowlist; user rulesets merge on top.
 - Bilingual README (中文 primary + English sibling), Apache 2.0 licensed.
 
-[Unreleased]: https://github.com/SuperMarioYL/redactgate/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/redactgate/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/SuperMarioYL/redactgate/releases/tag/v0.11.0
 [0.10.0]: https://github.com/SuperMarioYL/redactgate/releases/tag/v0.10.0
 [0.9.0]: https://github.com/SuperMarioYL/redactgate/releases/tag/v0.9.0
 [0.8.0]: https://github.com/SuperMarioYL/redactgate/releases/tag/v0.8.0
