@@ -15,8 +15,8 @@
   },
   "hero": {
     "eyebrow": {
-      "zh": "识别文本中的中国标识符、手机号和内网域名模式，按规则掩码或阻断，并可记录审计。",
-      "en": "Detect Chinese identifier, phone and internal-domain patterns in text, apply masking or blocking rules, and optionally record an audit."
+      "zh": "扫描 · 掩码 · 阻断",
+      "en": "SCAN · MASK · BLOCK"
     },
     "headline": {
       "zh": "先检查待发文本，\n再决定掩码或阻断",
@@ -52,28 +52,28 @@
         "en": "Inspect match locations"
       },
       "body": {
-        "zh": "scan 输出行列、类型与适用校验状态。",
-        "en": "scan emits line, column, type and applicable checksum status."
+        "zh": "scan 输出行列、类型与适用校验状态；全角数字按等价的半角数字识别。",
+        "en": "scan emits line, column, type and applicable checksum status; full-width digits are recognized as their ASCII equivalents."
       }
     },
     {
       "title": {
-        "zh": "策略明确",
-        "en": "Make policy explicit"
+        "zh": "重叠区间仍执行策略",
+        "en": "Policy survives overlap"
       },
       "body": {
-        "zh": "按规则选择掩码或不输出。",
-        "en": "Choose masking or no output according to policy."
+        "zh": "重叠命中簇内任一成员带 block 策略即阻断，不会因为合并到更高置信度的识别结果而漏出掩码值。",
+        "en": "A block-policy hit blocks even inside an overlap cluster, so merging into a higher-confidence detection cannot leak the value."
       }
     },
     {
       "title": {
-        "zh": "保留掩码记录",
-        "en": "Retain masked records"
+        "zh": "解码失败不报无命中",
+        "en": "No clean verdict after a bad decode"
       },
       "body": {
-        "zh": "可选审计保存处理后的预览与元数据。",
-        "en": "Optional audit retains masked previews and metadata."
+        "zh": "scan 按 BOM 解码 UTF-8、UTF-16 与 UTF-32；无法完整解码的文件给出告警并退出 3。",
+        "en": "scan decodes UTF-8, UTF-16 and UTF-32 from the BOM; a file it cannot decode cleanly warns and exits 3."
       }
     }
   ],
@@ -95,15 +95,15 @@
           "en": "From input to result"
         },
         "body": {
-          "zh": "实际运行 scan、label 掩码和 block 过滤器；最后一步没有 stdout。没有启动代理、发送模型请求或验证法律合规。",
-          "en": "The real scan, label masker and block filter run locally; the final step emits no stdout. No proxy, model request or legal-compliance verification is performed."
+          "zh": "实际运行 scan、label 掩码和 block 过滤器；scan 有命中退出 1，文件未能完整解码且无命中退出 3，block 命中退出 1 且 stdout 为空。没有启动代理、发送模型请求或验证法律合规。",
+          "en": "The real scan, label masker and block filter run locally. scan exits 1 on hits and 3 when no hit was found but a file could not be decoded cleanly; a block-policy hit exits 1 with empty stdout. No proxy, model request or legal-compliance verification is performed."
         },
         "image": {
           "light": "/assets/presentation/process-light.svg",
           "dark": "/assets/presentation/process-dark.svg",
           "alt": {
-            "zh": "实际运行 scan、label 掩码和 block 过滤器；最后一步没有 stdout。没有启动代理、发送模型请求或验证法律合规。",
-            "en": "The real scan, label masker and block filter run locally; the final step emits no stdout. No proxy, model request or legal-compliance verification is performed."
+            "zh": "scan、label 掩码与 block 过滤器的实际运行流程",
+            "en": "Actual run of scan, label masking and the block filter"
           },
           "mobile": {
             "light": "/assets/presentation/process-mobile-light.svg",
@@ -117,15 +117,15 @@
           "en": "How it works"
         },
         "body": {
-          "zh": "detectors 识别候选并执行适用校验，rules 合并内置与用户配置，redactor 处理命中区间，mask/proxy 消费结果并执行 block。audit 保存掩码预览与事件元数据。JSON 请求体路径会处理字符串值，响应转发支持流式读取。",
-          "en": "Detectors recognize candidates and apply relevant checks, rules merges defaults with overrides, and redactor rewrites matched spans. mask/proxy consumes the result and enforces block. Audit records masked previews and event metadata. The JSON-body path handles string values, and response forwarding supports streaming."
+          "zh": "detectors 识别候选并在检测入口把全角数字折算为等价的半角形式，rules 合并内置与用户配置。redactor 对每个重叠簇掩码成员区间的并集，簇内任一成员要求 block 时阻断。网关按 Content-Length 或 chunked 读取请求体，未支持的传输编码返回 501；响应只在 upstream 流结束后写入结束块，不伪造完整响应。audit 每条记录连同行尾一次写入。",
+          "en": "Detectors recognize candidates and canonicalize full-width digits at the detection boundary; rules merges defaults with overrides. redactor masks the union of every overlap-cluster span and blocks when any cluster member carries block policy. The gateway reads request bodies by Content-Length or chunked framing and returns 501 for an unsupported transfer coding; a forwarded response finishes only after the upstream stream ends, with no fabricated complete response. Audit writes each record together with its terminator."
         },
         "image": {
           "light": "/assets/presentation/architecture-light.svg",
           "dark": "/assets/presentation/architecture-dark.svg",
           "alt": {
-            "zh": "detectors 识别候选并执行适用校验，rules 合并内置与用户配置，redactor 处理命中区间，mask/proxy 消费结果并执行 block。audit 保存掩码预览与事件元数据。JSON 请求体路径会处理字符串值，响应转发支持流式读取。",
-            "en": "Detectors recognize candidates and apply relevant checks, rules merges defaults with overrides, and redactor rewrites matched spans. mask/proxy consumes the result and enforces block. Audit records masked previews and event metadata. The JSON-body path handles string values, and response forwarding supports streaming."
+            "zh": "detectors、rules、redactor 与网关之间的数据流",
+            "en": "Data flow through detectors, rules, redactor and the gateway"
           },
           "mobile": {
             "light": "/assets/presentation/architecture-mobile-light.svg",
@@ -146,8 +146,8 @@
           "light": "/assets/presentation/integrations-light.svg",
           "dark": "/assets/presentation/integrations-dark.svg",
           "alt": {
-            "zh": "只处理经过本工具的输入；未路由流量、未支持格式、漏报模式不会自动受保护。网关接入与模型协议兼容性需要单独验证，不能仅凭 stdin 结果宣称全链路保护。",
-            "en": "Only routed input is processed. Unrouted traffic, unsupported formats and missed patterns are not automatically protected. Gateway integration and model-protocol compatibility require separate validation beyond stdin results."
+            "zh": "经过本工具的路由流量范围",
+            "en": "Scope of the traffic routed through the tool"
           },
           "mobile": {
             "light": "/assets/presentation/integrations-mobile-light.svg",
@@ -166,6 +166,17 @@
           "zh": "需要显式客户端 base URL 接入；不透明拦截系统全部 HTTPS。",
           "en": "Explicit client base-URL routing is required; system-wide HTTPS is not transparently intercepted."
         }
+      },
+      {
+        "title": {
+          "zh": "scan 退出码",
+          "en": "scan exit codes"
+        },
+        "body": {
+          "zh": "0 表示全部文件可读且无命中；1 表示发现命中，优先于 3；3 表示没有命中但有文件未能完整解码。",
+          "en": "0 means every file was readable and clean; 1 means hits were found and takes precedence over 3; 3 means no hits were found but a file could not be decoded cleanly."
+        },
+        "code": "python -m redactgate.cli scan FILE --json"
       }
     ]
   },
@@ -175,8 +186,8 @@
       "en": "Actual demo output"
     },
     "note": {
-      "zh": "实际运行 scan、label 掩码和 block 过滤器；最后一步没有 stdout。没有启动代理、发送模型请求或验证法律合规。",
-      "en": "The real scan, label masker and block filter run locally; the final step emits no stdout. No proxy, model request or legal-compliance verification is performed."
+      "zh": "三条命令在本机实际运行；记录中的 output 是 stdout，scan 与 block 命中时退出 1，block 的状态行写入 stderr。",
+      "en": "All three commands ran locally; the recorded output is stdout. scan and block exit 1 on a hit, and the block status line goes to stderr."
     },
     "source": "https://github.com/SuperMarioYL/redactgate/blob/main/docs/demo-results.json",
     "steps": [
@@ -230,8 +241,8 @@
       "en": "Start with complete input"
     },
     "body": {
-      "zh": "需要 Python 3.12+。示例使用刻意构造的测试文本，scan 与 block 命中时退出 1 是预期行为。",
-      "en": "Requires Python 3.12+. The demo uses deliberately synthetic text. Exit 1 from scan or block is expected when a hit is present."
+      "zh": "需要 Python 3.12+。示例使用刻意构造的测试文本，scan 与 block 命中时退出 1 是预期行为；scan 对未能完整解码的文件退出 3。",
+      "en": "Requires Python 3.12+. The demo uses deliberately synthetic text. Exit 1 from scan or block is expected when a hit is present; scan exits 3 for a file it could not decode cleanly."
     },
     "steps": [
       {
@@ -258,6 +269,14 @@
     {
       "zh": "规则 confidence 是静态分值，不是已校准概率。",
       "en": "Rule confidence is a fixed score, not a calibrated probability."
+    },
+    {
+      "zh": "全角数字会按等价的半角数字识别；其他非 ASCII 数字写法不保证被识别。",
+      "en": "Full-width digits are recognized as their ASCII equivalents; other non-ASCII digit spellings are not guaranteed to be detected."
+    },
+    {
+      "zh": "网关只解码 Content-Length 与 chunked 请求体，其他传输编码返回 501。",
+      "en": "The gateway decodes Content-Length and chunked request bodies only; other transfer codings return 501."
     },
     {
       "zh": "本地检测不等于法律合规或全链路防泄漏证明。",
