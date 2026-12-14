@@ -210,7 +210,10 @@ def redact_detections(
     is rewritten (a ``label`` replacement changes length). Overlapping
     detections are collapsed into one cluster, so a value caught by two
     recognizers is masked (and audited) once; the cluster is masked as the union
-    of its members' spans, so no byte any recognizer flagged is left raw.
+    of its members' spans, so no byte any recognizer flagged is left raw. A
+    cluster whose members include any ``Policy.BLOCK`` type is blocked as a
+    whole — the block is not downgraded just because a higher-confidence
+    detection (or a custom pattern) owns the cluster's identity.
 
     Args:
         text: the buffer to rewrite.
@@ -225,15 +228,25 @@ def redact_detections(
     rules = ruleset if ruleset is not None else load_default_ruleset()
     style = rules.masking
 
-    ordered = _dedupe_spans(detections, text)
+    clusters = _dedupe_spans(detections, text)
     redactions: list[Redaction] = []
     blocked = False
     buffer = text
 
     # Apply from the end so untouched offsets remain valid during rewrite.
-    for detection in sorted(ordered, key=lambda d: d.start, reverse=True):
+    for cluster in reversed(clusters):
+        detection = cluster.detection
         masked = mask_value(detection.raw, detection.type, style)
-        policy = rules.policy_for(detection.type)
+        # Fail closed over the WHOLE cluster, not just its dominant type: a
+        # block-policy recognition that overlapped a higher-confidence one would
+        # otherwise lose its BLOCK (the cluster keeps the dominant type's
+        # policy), so the masked bytes egress with action=mask in the audit log
+        # even though the operator asked to stop the request.
+        policy = (
+            Policy.BLOCK
+            if any(rules.policy_for(m.type) is Policy.BLOCK for m in cluster.members)
+            else rules.policy_for(detection.type)
+        )
         if policy is Policy.BLOCK:
             blocked = True
         buffer = buffer[: detection.start] + masked + buffer[detection.end :]
@@ -291,7 +304,22 @@ def _union_span(dominant: Detection, other: Detection, text: str) -> Detection:
     )
 
 
-def _dedupe_spans(detections: Iterable[Detection], text: str) -> list[Detection]:
+@dataclass(frozen=True)
+class _SpanCluster:
+    """One overlap cluster: the dominant (union-widened) span plus its members.
+
+    ``detection`` is the span that will be masked and audited (the dominant
+    member's identity, widened to the union of every member's span). ``members``
+    keeps the original detections so callers can still resolve per-detection
+    facts — notably the per-type policy, which must be read from every member and
+    not only from the dominant one.
+    """
+
+    detection: Detection
+    members: tuple[Detection, ...]
+
+
+def _dedupe_spans(detections: Iterable[Detection], text: str) -> list[_SpanCluster]:
     """Collapse overlapping PII spans into one union span per cluster.
 
     Two recognizers can flag *overlapping* (not just identical) spans for one
@@ -321,18 +349,22 @@ def _dedupe_spans(detections: Iterable[Detection], text: str) -> list[Detection]
     ordered = sorted(
         detections, key=lambda d: (-d.confidence, -(d.end - d.start), d.start)
     )
-    clusters: list[Detection] = []
+    clusters: list[_SpanCluster] = []
     for det in ordered:
         merged = det
-        remaining: list[Detection] = []
-        for kept in clusters:
-            if _overlaps(merged, kept):
-                # ``kept`` was accepted first, so it is the cluster's dominant
-                # member: widen IT to cover the newcomer and keep its identity.
-                merged = _union_span(kept, merged, text)
+        members = (det,)
+        remaining: list[_SpanCluster] = []
+        for cluster in clusters:
+            if _overlaps(merged, cluster.detection):
+                # ``cluster.detection`` was accepted first, so it is the
+                # cluster's dominant member: widen IT to cover the newcomer and
+                # keep its identity, while remembering every member so the
+                # per-type policy of each stays consultable.
+                merged = _union_span(cluster.detection, merged, text)
+                members = members + cluster.members
             else:
-                remaining.append(kept)
-        remaining.append(merged)
+                remaining.append(cluster)
+        remaining.append(_SpanCluster(merged, members))
         clusters = remaining
     # Back to document order so redact_detections can apply right-to-left safely.
-    return sorted(clusters, key=lambda d: (d.start, d.end))
+    return sorted(clusters, key=lambda c: (c.detection.start, c.detection.end))

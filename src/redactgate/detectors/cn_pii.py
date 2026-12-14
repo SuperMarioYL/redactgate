@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, Sequence
 
 from ..rules import (
+    CHECKSUM_LABELS,
     DETECTOR_TYPES,
     CustomPattern,
     Ruleset,
@@ -343,7 +344,10 @@ RECOGNIZERS: dict[str, "Recognizer | _IntranetDomainRecognizer"] = {
 #: Built-in checksum validators a custom pattern can reuse. Maps the
 #: ``checksum`` label (matching a built-in detector type) to
 #: ``(validator, cleaner)`` so e.g. a bank-card-shaped custom pattern strips
-#: grouping separators before its Luhn check.
+#: grouping separators before its Luhn check. Dispatch is gated by
+#: :data:`~redactgate.rules.CHECKSUM_LABELS` — the same tuple the ruleset loader
+#: validates against — and indexing (rather than ``.get``) makes a label that is
+#: allowed but unmapped raise instead of silently dropping the checksum gate.
 _CHECKSUM_VALIDATORS: dict[str, tuple[Callable[[str], bool], Callable[[str], str]]] = {
     "id_card": (is_valid_id_card, _identity),
     "bank_card": (is_valid_bank_card, _strip_separators),
@@ -360,7 +364,7 @@ _CUSTOM_RECOGNIZER_CACHE: dict[CustomPattern, "Recognizer"] = {}
 def _build_custom_recognizer(cp: CustomPattern) -> "Recognizer":
     """Compile one user :class:`CustomPattern` into a :class:`Recognizer`."""
     pattern = re.compile(cp.pattern)  # already validated at ruleset-load time
-    if cp.checksum in _CHECKSUM_VALIDATORS:
+    if cp.checksum is not None and cp.checksum in CHECKSUM_LABELS:
         validator, cleaner = _CHECKSUM_VALIDATORS[cp.checksum]
     else:
         validator, cleaner = None, _identity

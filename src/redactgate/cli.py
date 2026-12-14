@@ -17,6 +17,7 @@ declared in ``pyproject.toml``.
 
 from __future__ import annotations
 
+import codecs
 import dataclasses
 import sys
 from pathlib import Path
@@ -72,7 +73,10 @@ def _load_rules(rules_path: Optional[str]) -> Ruleset:
             return load_ruleset(rules_path)
         return load_default_ruleset()
     except RulesError as exc:
-        _err.print(f"[red]error:[/red] {exc}")
+        # soft_wrap: the message names the offending key and the accepted values;
+        # at rich's non-TTY width 80 the default word-wrap would split it across
+        # lines (the same width-fragile one-line status class fixed in v0.9.0).
+        _err.print(f"[red]error:[/red] {exc}", soft_wrap=True)
         sys.exit(2)
 
 
@@ -129,6 +133,44 @@ def cli() -> None:  # pragma: no cover - click dispatch
 # redactgate scan <file>
 # --------------------------------------------------------------------------- #
 
+#: BOMs that identify the file's Unicode encoding. UTF-32 entries must precede
+#: UTF-16 because the UTF-32LE BOM begins with the UTF-16LE BOM.
+_BOM_ENCODINGS = (
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
+
+def _decode_file(path: Path) -> tuple[str, bool]:
+    """Decode a scan target, reporting whether the decode lost information.
+
+    A BOM is authoritative: PowerShell redirection and Windows exports write
+    UTF-16, whose interleaved NUL bytes previously turned each digit run into
+    unmatchable text while ``scan`` reported a clean file. BOM-less content is
+    tried as strict UTF-8 first; only a failure falls back to
+    ``errors="replace"`` (the old behaviour).
+
+    Returns:
+        ``(text, decoding_loss)``. ``decoding_loss`` is True when the text still
+        carries U+FFFD replacement characters or NUL bytes — i.e. the bytes as
+        written were not fully readable, so a "no PII" verdict would be a false
+        all-clear.
+    """
+    raw = path.read_bytes()
+    for bom, encoding in _BOM_ENCODINGS:
+        if raw.startswith(bom):
+            text = raw.decode(encoding, errors="replace")
+            break
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("utf-8", errors="replace")
+    return text, ("\ufffd" in text or "\x00" in text)
+
 
 @cli.command(help="Scan file(s) (or stdin via '-') and list every CN-PII hit.")
 @click.argument("files", nargs=-1, required=True)
@@ -150,10 +192,13 @@ def scan(files: tuple[str, ...], rules_path: Optional[str], as_json: bool) -> No
 
     Pass ``-`` to read from stdin (e.g. ``git diff | redactgate scan -``), or
     multiple paths to scan them in one invocation. Exit code is 1 if any PII is
-    found (so CI / pre-commit hooks can gate on it), 0 otherwise.
+    found (so CI / pre-commit hooks can gate on it), 0 when every file was
+    readable and clean, and 3 when no hits were found but one or more files
+    could not be decoded cleanly (an all-clear would be a false negative).
     """
     ruleset = _load_rules(rules_path)
     sources: list[tuple[str, list]] = []
+    undecodable: list[str] = []
     any_hits = False
     for path in files:
         if path == "-":
@@ -164,12 +209,21 @@ def scan(files: tuple[str, ...], rules_path: Optional[str], as_json: bool) -> No
             if not file_path.is_file():
                 _err.print(f"[red]error:[/red] {path}: not a file")
                 sys.exit(2)
-            text = file_path.read_text(encoding="utf-8", errors="replace")
+            text, decoding_loss = _decode_file(file_path)
             label = str(file_path)
+            if decoding_loss:
+                undecodable.append(label)
         hits = scan_text(text, ruleset)
         sources.append((label, hits))
         if hits:
             any_hits = True
+
+    for label in undecodable:
+        _err.print(
+            f"[yellow]warning:[/yellow] {label}: decoded with replacement "
+            "characters or NUL bytes; scan results may be incomplete.",
+            soft_wrap=True,
+        )
 
     if as_json:
         import json
@@ -189,10 +243,12 @@ def scan(files: tuple[str, ...], rules_path: Optional[str], as_json: bool) -> No
                         ensure_ascii=False,
                     )
                 )
-        sys.exit(1 if any_hits else 0)
+        sys.exit(1 if any_hits else (3 if undecodable else 0))
 
     if not any_hits:
         for label, _hits in sources:
+            if label in undecodable:
+                continue
             # soft_wrap=True: the label is a user-supplied path of arbitrary
             # length; at a narrow console width rich's default word-wrap
             # breaks "no CN-PII" across lines (the ci-red regression this
@@ -200,7 +256,7 @@ def scan(files: tuple[str, ...], rules_path: Optional[str], as_json: bool) -> No
             _out.print(
                 f"[green]✓[/green] {label}: no CN-PII detected.", soft_wrap=True
             )
-        sys.exit(0)
+        sys.exit(3 if undecodable else 0)
 
     total = 0
     for label, hits in sources:

@@ -56,7 +56,7 @@ The complete input is [presentation-input.txt](examples/presentation-input.txt),
 
 ## Usage
 
-scan FILE --json emits locations, types and rule scores, exiting 1 on hits. mask reads stdin; --style selects masking, --report sends a summary to stderr, and --audit enables JSONL. Default partial masking retains prefix/suffix characters and is not full anonymization.
+scan FILE --json emits locations, types and rule scores, exiting 1 on hits. scan exit codes: 0 means every file was readable and clean, 1 means hits were found, and 3 means a file could not be decoded cleanly (for example BOM-less UTF-16) — in that case scan warns instead of printing "no CN-PII detected". mask reads stdin; --style selects masking, --report sends a summary to stderr, and --audit enables JSONL. Default partial masking retains prefix/suffix characters and is not full anonymization.
 
 ## Recorded demo
 

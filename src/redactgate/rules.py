@@ -41,6 +41,12 @@ DETECTOR_TYPES: tuple[str, ...] = (
     "intranet_domain",
 )
 
+#: Built-in checksum gates a ``custom_patterns`` entry may tie itself to. This is
+#: the single source of truth for the label set: the loader rejects any other
+#: label, and ``detectors.cn_pii`` keys its validator dispatch from this tuple so
+#: validation and recognizer dispatch cannot diverge.
+CHECKSUM_LABELS: tuple[str, ...] = ("id_card", "bank_card", "uscc")
+
 #: Resource name of the bundled default ruleset when installed as a package.
 #: (At build time ``rules/default.yaml`` is force-included here; when running
 #: from a source checkout we fall back to the repo-root ``rules/default.yaml``.)
@@ -295,13 +301,23 @@ def _coerce_custom_patterns(raw: Any) -> tuple[CustomPattern, ...]:
         conf = _opt_float(
             entry.get("confidence"), f"custom_patterns[{i}].confidence"
         )
+        checksum = (
+            str(entry["checksum"]) if entry.get("checksum") is not None else None
+        )
+        if checksum is not None and checksum not in CHECKSUM_LABELS:
+            # An unknown label used to be stored verbatim and silently fall back
+            # to a regex-only recognizer, dropping the checksum gate the user
+            # declared (over-redaction with a normal success). Reject it like
+            # every other enumerated ruleset field.
+            raise RulesError(
+                f"custom_patterns[{i}] has unknown checksum {checksum!r}; "
+                f"expected {'|'.join(CHECKSUM_LABELS)}"
+            )
         out.append(
             CustomPattern(
                 type=str(entry["type"]),
                 pattern=pattern_str,
-                checksum=(
-                    str(entry["checksum"]) if entry.get("checksum") is not None else None
-                ),
+                checksum=checksum,
                 confidence=conf if conf is not None else 0.6,
             )
         )

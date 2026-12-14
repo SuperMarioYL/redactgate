@@ -190,6 +190,19 @@ def build_entry(
 # --------------------------------------------------------------------------- #
 
 
+def _needs_line_boundary(path: Path) -> bool:
+    """True if ``path`` is non-empty and its last byte is not a newline."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                return False
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) != b"\n"
+    except OSError:  # pragma: no cover - path was just opened for append
+        return False
+
+
 @dataclass
 class AuditLog:
     """An append-only JSONL audit sink.
@@ -220,6 +233,17 @@ class AuditLog:
                 target.parent.mkdir(parents=True, exist_ok=True)
             self.stream = open(target, "a", encoding="utf-8")
             self._own_stream = True
+            # Repair a torn tail before the first append. A file whose last write
+            # flushed the record body but not its "\n" terminator (an
+            # interruption, a killed process, a copied/edited log) would
+            # otherwise concatenate the next record onto that partial line: the
+            # two fuse into one non-JSON line, read_entries drops it by design,
+            # and both the previously valid record and the new one are lost.
+            # Terminating the existing partial line first keeps every record on
+            # its own line.
+            if _needs_line_boundary(target):
+                self.stream.write("\n")
+                self.stream.flush()
 
     # -- writing -----------------------------------------------------------
 
@@ -234,8 +258,10 @@ class AuditLog:
         """
         assert self.stream is not None  # set in __post_init__
         with self._lock:
-            self.stream.write(entry.to_json())
-            self.stream.write("\n")
+            # One write for the record AND its terminator: an interruption can
+            # never flush a body without the "\n", which is how a torn tail (and
+            # the merged-record loss it causes) is produced in the first place.
+            self.stream.write(entry.to_json() + "\n")
             self.stream.flush()
             self.count += 1
 

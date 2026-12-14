@@ -56,7 +56,7 @@ python -m redactgate.cli mask --rules examples/presentation-block.yaml < example
 
 ## 使用
 
-scan FILE --json 输出位置、类型和规则分值；有命中退出 1。mask 从 stdin 读取，--style 选择掩码形式，--report 将统计写入 stderr，--audit 可记录 JSONL。默认 partial 保留头尾字符，不能当作完整匿名化。
+scan FILE --json 输出位置、类型和规则分值；有命中退出 1。scan 退出码：0 表示读取正常且无命中，1 表示发现命中，3 表示有文件无法完整解码（例如 BOM-less UTF-16）——此时不会输出"no CN-PII detected"，而是给出告警。mask 从 stdin 读取，--style 选择掩码形式，--report 将统计写入 stderr，--audit 可记录 JSONL。默认 partial 保留头尾字符，不能当作完整匿名化。
 
 ## 实际 Demo
 

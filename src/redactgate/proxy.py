@@ -263,6 +263,65 @@ class RedactedBody:
     blocked: bool = False
 
 
+class _RequestBodyError(Exception):
+    """A request body that cannot be framed; carries the status to answer with."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _read_chunked_body(rfile: IO[bytes]) -> bytes:
+    """Decode a ``Transfer-Encoding: chunked`` request body from ``rfile``.
+
+    A client that streams its body (``httpx`` with an iterator ``content=``, a
+    coding agent uploading a large diff) frames it with chunked transfer coding
+    and no ``Content-Length``. Reading only ``Content-Length`` therefore yielded
+    ``b""``: the body was never redacted, never audited and never forwarded, yet
+    the client still received the upstream's normal response — silent request
+    loss on the one path that promises request-body masking. Decoding the chunk
+    stream here keeps that path honest.
+
+    Raises:
+        _RequestBodyError: status 400 for malformed framing.
+    """
+    body = bytearray()
+    while True:
+        line = rfile.readline(65537)
+        if not line:
+            raise _RequestBodyError(400, "malformed chunked body: missing chunk size")
+        size_field = line.split(b";", 1)[0].strip()
+        try:
+            size = int(size_field, 16)
+        except ValueError as exc:
+            raise _RequestBodyError(
+                400, "malformed chunked body: invalid chunk size"
+            ) from exc
+        if size < 0:
+            raise _RequestBodyError(400, "malformed chunked body: invalid chunk size")
+        if size == 0:
+            break
+        chunk = rfile.read(size)
+        if len(chunk) != size:
+            raise _RequestBodyError(400, "malformed chunked body: truncated chunk")
+        body += chunk
+        if rfile.read(2) != b"\r\n":
+            raise _RequestBodyError(
+                400, "malformed chunked body: missing chunk terminator"
+            )
+    # The last-chunk is followed by an (often empty) trailer section and a blank
+    # line. Consume it so the connection is positioned for the next request.
+    while True:
+        line = rfile.readline(65537)
+        if not line:
+            raise _RequestBodyError(
+                400, "malformed chunked body: missing trailer terminator"
+            )
+        if line in (b"\r\n", b"\n"):
+            break
+    return bytes(body)
+
+
 def make_handler(
     config: ProxyConfig,
     forward: Callable[[str, str, dict[str, str], bytes, float], "UpstreamResponse"],
@@ -315,9 +374,44 @@ def make_handler(
                 return urljoin(config.upstream, self.path)
             return self.path
 
-        def _handle(self) -> None:
+        def _read_request_body(self) -> bytes:
+            """Read the request body according to its framing.
+
+            ``Transfer-Encoding: chunked`` (no Content-Length) is decoded from
+            the chunk stream; a Content-Length body is read as before. An
+            unsupported transfer coding or malformed framing raises
+            :class:`_RequestBodyError` so the caller can fail closed without
+            forwarding or auditing.
+
+            Raises:
+                _RequestBodyError: unsupported coding (501) or malformed body (400).
+            """
+            transfer_encoding = self.headers.get("Transfer-Encoding", "")
+            codings = [
+                coding.strip().lower()
+                for coding in transfer_encoding.split(",")
+                if coding.strip()
+            ]
+            if codings:
+                if codings != ["chunked"]:
+                    raise _RequestBodyError(
+                        501,
+                        f"unsupported transfer coding: {transfer_encoding}",
+                    )
+                return _read_chunked_body(self.rfile)
             length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length) if length else b""
+            return self.rfile.read(length) if length else b""
+
+        def _handle(self) -> None:
+            try:
+                raw = self._read_request_body()
+            except _RequestBodyError as exc:
+                # Fail closed: the body was never decoded, so it cannot be
+                # redacted. Answer with an error (501 unsupported coding / 400
+                # malformed framing), do not forward and do not audit.
+                self.close_connection = True
+                self._send_simple(exc.status, str(exc))
+                return
             content_type = self.headers.get("Content-Type", "")
             redacted = (
                 self._redact_body(raw, content_type)
@@ -338,7 +432,8 @@ def make_handler(
             masked = redacted.body
             url = self._forward_url()
             # Drop hop-by-hop + content-length (recomputed for the masked body) +
-            # the client's Host. In gateway mode the client points its model-SDK
+            # transfer-encoding (httpx re-frames whatever body it is given) + the
+            # client's Host. In gateway mode the client points its model-SDK
             # base URL at this local proxy, so its Host is 127.0.0.1:<port>;
             # httpx honours an explicitly-supplied Host over the URL-derived one,
             # which would make the model-API edge (Cloudflare/ALB/nginx) route by
@@ -348,7 +443,13 @@ def make_handler(
                 k: v
                 for k, v in self.headers.items()
                 if k.lower()
-                not in ("content-length", "proxy-connection", "connection", "host")
+                not in (
+                    "content-length",
+                    "transfer-encoding",
+                    "proxy-connection",
+                    "connection",
+                    "host",
+                )
             }
             try:
                 upstream_resp = forward(
@@ -382,8 +483,10 @@ def make_handler(
                 # model API could keep generating tokens into a buffer with no
                 # consumer. Wrapping the header send ensures a header-send
                 # failure still enters the finally and releases the upstream
-                # stream. The terminating-chunk write below is itself guarded so
-                # a second BrokenPipeError there does not mask the original.
+                # stream. The terminating chunk is written only after a clean
+                # exhaustion (see the finally), and that write is itself guarded
+                # so a second BrokenPipeError does not mask the original error.
+                exhausted = False
                 try:
                     self._send_upstream_headers(upstream_resp)
                     self.send_header("Transfer-Encoding", "chunked")
@@ -396,28 +499,34 @@ def make_handler(
                                 + b"\r\n"
                             )
                             self.wfile.flush()
+                    exhausted = True
                 finally:
-                    # Release the upstream stream and emit the terminating chunk.
-                    # upstream_resp.stream is _httpx_forward's _UpstreamStream,
-                    # whose .close() unconditionally closes the httpx Response
-                    # (and an owned Client) — so it releases the stream even when
+                    # Release the upstream stream. upstream_resp.stream is
+                    # _httpx_forward's _UpstreamStream, whose .close()
+                    # unconditionally closes the httpx Response (and an owned
+                    # Client) — so it releases the stream even when
                     # end_headers() raised before iteration began, since a bare
                     # generator's close() is a no-op while never started (the
-                    # v0.6.0 residual fix for the v0.5.0 stream-leak). The chunk
-                    # write is guarded: if the client is gone the original
-                    # header-send error must propagate, not be masked by a write
-                    # failure here.
+                    # v0.6.0 residual fix for the v0.5.0 stream-leak).
                     _close = getattr(upstream_resp.stream, "close", None)
                     if _close is not None:
                         try:
                             _close()
                         except Exception:
                             pass
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except Exception:
-                        pass
+                    # The terminating chunk means "body complete" (RFC 9112).
+                    # Only emit it after the upstream iterable was exhausted
+                    # normally: on a mid-stream upstream failure (ReadTimeout /
+                    # RemoteProtocolError) writing it would hand the client a
+                    # framing-complete 200 for a truncated answer and hide the
+                    # failure. Dropping the connection without the terminator
+                    # leaves the message detectably incomplete.
+                    if exhausted:
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except Exception:
+                            pass
                 return
             # Buffered (non-streamable) response: httpx already decompressed the
             # body, so we advertise Content-Length of the decompressed bytes and

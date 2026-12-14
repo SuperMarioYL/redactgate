@@ -15,14 +15,19 @@ matching the fixtures in ``test_checksum.py``.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import gzip
+import http.client
 import io
 import json
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from redactgate.audit import (
@@ -34,6 +39,7 @@ from redactgate.audit import (
 )
 from redactgate.cli import cli
 from redactgate.detectors import detect
+from redactgate.detectors.cn_pii import _CHECKSUM_VALIDATORS
 from redactgate.proxy import (
     ProxyConfig,
     RedactingProxyServer,
@@ -50,6 +56,7 @@ from redactgate.redactor import (
     redact_text,
 )
 from redactgate.rules import (
+    CHECKSUM_LABELS,
     MaskingStyle,
     MaskStyleName,
     Policy,
@@ -570,6 +577,14 @@ class _FakeRFile:
         else:
             d, self._data = self._data[:n], self._data[n:]
         return d
+
+    def readline(self, size: int = -1) -> bytes:
+        idx = self._data.find(b"\n")
+        end = len(self._data) if idx == -1 else idx + 1
+        if size >= 0:
+            end = min(end, size)
+        line, self._data = self._data[:end], self._data[end:]
+        return line
 
 
 class _FakeWFile:
@@ -1330,3 +1345,784 @@ def test_malformed_rulesets_raise_rules_error(tmp_path) -> None:
         except RulesError:
             continue
         raise AssertionError(f"{name} did not raise RulesError")
+
+
+# --------------------------------------------------------------------------- #
+# v0.11.0 — fix-overlap-cluster-loses-block-policy.
+#
+# redact_detections resolved the egress action from the post-dedupe cluster's
+# DOMINANT type only. A detection whose type is configured `policy: block` was
+# then downgraded to mask whenever another detection overlapped it, so the
+# masked value egressed while the audit log said nothing about a block.
+# --------------------------------------------------------------------------- #
+
+
+def _write_rules(tmp_path, name: str, body: str):
+    path = tmp_path / name
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_overlap_cluster_keeps_block_policy_from_absorbed_member(tmp_path) -> None:
+    """An identical-span id_card/bank_card cluster must block when bank_card does."""
+    rules = _write_rules(
+        tmp_path, "bank-block.yaml", "detectors:\n  bank_card:\n    policy: block\n"
+    )
+    audit_file = tmp_path / "audit.jsonl"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["mask", "--rules", str(rules), "--audit", str(audit_file)],
+        input="622202100011200008",  # GB 11643 valid AND Luhn valid
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""  # masked bytes must not egress under BLOCK
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1
+    assert entries[0].action == "block"
+
+
+def test_overlap_cluster_keeps_block_policy_on_nested_span(tmp_path) -> None:
+    """bank_card's 17-digit prefix inside an 身份证-X must still block."""
+    rules = _write_rules(
+        tmp_path, "bank-block.yaml", "detectors:\n  bank_card:\n    policy: block\n"
+    )
+    audit_file = tmp_path / "audit.jsonl"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["mask", "--rules", str(rules), "--audit", str(audit_file)],
+        input="c id 11010119900300206X d",
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1
+    assert entries[0].action == "block"
+
+
+def test_overlap_cluster_keeps_block_policy_under_custom_pattern(tmp_path) -> None:
+    """A higher-confidence custom pattern must not mask away a block-policy hit."""
+    rules = _write_rules(
+        tmp_path,
+        "card-prefix-block.yaml",
+        "default_policy: mask\n"
+        "detectors:\n"
+        "  bank_card:\n"
+        "    policy: block\n"
+        "custom_patterns:\n"
+        "  - type: card_prefix\n"
+        "    pattern: '\\d{6}'\n"
+        "    confidence: 0.99\n",
+    )
+    audit_file = tmp_path / "audit.jsonl"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["mask", "--rules", str(rules), "--audit", str(audit_file)],
+        input="pay with 6222021000112230 now",
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1
+    assert entries[0].action == "block"
+
+
+def test_overlap_cluster_keeps_block_policy_in_reverse_direction(tmp_path) -> None:
+    """id_card BLOCK + a full-width custom pattern the other way round also blocks."""
+    rules = _write_rules(
+        tmp_path,
+        "id-block.yaml",
+        "detectors:\n"
+        "  id_card:\n"
+        "    policy: block\n"
+        "custom_patterns:\n"
+        "  - type: account\n"
+        "    pattern: '^\\d{18}$'\n"
+        "    confidence: 1.0\n",
+    )
+    audit_file = tmp_path / "audit.jsonl"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["mask", "--rules", str(rules), "--audit", str(audit_file)],
+        input="110101199003078515",
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1
+    assert entries[0].action == "block"
+
+
+def test_block_policy_gateway_refuses_overlap_cluster_without_forwarding(
+    tmp_path,
+) -> None:
+    """Gateway: a BLOCK absorbed in an overlap cluster yields 403, never forward()."""
+    forwarded: dict[str, object] = {}
+
+    def fake_forward(method, url, headers, body, timeout):
+        forwarded["called"] = True
+        return UpstreamResponse(200, {"Content-Type": "application/json"}, b"{}")
+
+    ruleset = load_ruleset(
+        _write_rules(
+            tmp_path, "bank-block.yaml", "detectors:\n  bank_card:\n    policy: block\n"
+        )
+    )
+    audit_file = tmp_path / "audit.jsonl"
+    with AuditLog(audit_file) as log:
+        handler_cls = make_handler(
+            ProxyConfig.build(ruleset=ruleset, audit=log, upstream="https://x.test"),
+            fake_forward,
+        )
+        body = json.dumps(
+            {"messages": [{"role": "user", "content": "622202100011200008"}]}
+        ).encode("utf-8")
+        status, wfile, _sent = _drive_handle(
+            handler_cls,
+            command="POST",
+            path="/v1/messages",
+            body=body,
+            headers=[
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(body))),
+            ],
+        )
+
+    assert status == 403
+    assert "called" not in forwarded
+    assert b"622202100011200008" not in wfile
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1
+    assert entries[0].action == "block"
+
+
+def test_mask_only_overlap_still_yields_one_masked_redaction(tmp_path) -> None:
+    """Control: with no block policy the cluster is masked whole, once, exit 0."""
+    runner = CliRunner()
+    result = runner.invoke(cli, ["mask"], input="id=11010119900300206X")
+    assert result.exit_code == 0
+    assert result.stdout == "id=1101**********206X"
+    assert "masked 1 field(s)" in result.stderr
+
+
+def test_block_policy_does_not_fire_on_non_pii_numbers(tmp_path) -> None:
+    """Control: a plain 18-digit counter is not a hit, so BLOCK does not fire."""
+    rules = _write_rules(
+        tmp_path, "bank-block.yaml", "detectors:\n  bank_card:\n    policy: block\n"
+    )
+    audit_file = tmp_path / "audit.jsonl"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["mask", "--rules", str(rules), "--audit", str(audit_file)],
+        input="counter=110101199003078500",  # bad checksum, not PII
+    )
+    assert result.exit_code == 0
+    assert result.stdout == "counter=110101199003078500"
+    assert list(read_entries(audit_file)) == []  # no redaction -> no audit entry
+
+
+def test_block_policy_fires_on_plain_bank_card(tmp_path) -> None:
+    """Control: the block ruleset itself still stops a lone bank-card hit."""
+    rules = _write_rules(
+        tmp_path, "bank-block.yaml", "detectors:\n  bank_card:\n    policy: block\n"
+    )
+    runner = CliRunner()
+    result = runner.invoke(cli, ["mask", "--rules", str(rules)], input="6222021000112230")
+    assert result.exit_code == 1
+    assert result.stdout == ""
+
+
+# --------------------------------------------------------------------------- #
+# v0.11.0 — fix-gateway-chunked-request-body-dropped.
+#
+# _handle framed the request body from Content-Length only. A chunked body (no
+# Content-Length) therefore read as b"": unredacted, unaudited and never
+# delivered, while the client still saw the upstream's 200.
+# --------------------------------------------------------------------------- #
+
+
+def _chunked_body(payload: bytes, chunk_size: int = 7) -> bytes:
+    framed = bytearray()
+    for start in range(0, len(payload), chunk_size):
+        part = payload[start : start + chunk_size]
+        framed += ("%x\r\n" % len(part)).encode("ascii") + part + b"\r\n"
+    return bytes(framed) + b"0\r\n\r\n"
+
+
+def test_gateway_decodes_chunked_request_body_before_redacting(tmp_path) -> None:
+    forwarded: dict[str, object] = {}
+
+    def fake_forward(method, url, headers, body, timeout):
+        forwarded["body"] = body
+        forwarded["headers"] = headers
+        return UpstreamResponse(200, {"Content-Type": "application/json"}, b"{}")
+
+    audit_file = tmp_path / "audit.jsonl"
+    payload = json.dumps({"messages": [{"content": f"id={ID_CARD}"}]}).encode("utf-8")
+    with AuditLog(audit_file) as log:
+        handler_cls = make_handler(
+            ProxyConfig.build(audit=log, upstream="https://x.test"), fake_forward
+        )
+        status, _wfile, _sent = _drive_handle(
+            handler_cls,
+            command="POST",
+            path="/v1/messages",
+            body=_chunked_body(payload, 5),
+            headers=[
+                ("Content-Type", "application/json"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+        )
+
+    assert status == 200
+    decoded = json.loads(forwarded["body"].decode("utf-8"))
+    content = decoded["messages"][0]["content"]
+    assert ID_CARD not in content
+    assert "1101**********8515" in content
+    # the client's chunked framing must not be replayed upstream.
+    assert "transfer-encoding" not in {k.lower() for k in forwarded["headers"]}
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1
+    assert entries[0].type == "id_card"
+
+
+@pytest.mark.parametrize(
+    "framed",
+    [
+        b"nothex\r\nbody\r\n0\r\n\r\n",       # invalid chunk-size line
+        b"5\r\nhello\r\n",                     # missing terminating chunk
+        b"5\r\nhelloXX0\r\n\r\n",              # missing chunk terminator
+    ],
+)
+def test_gateway_rejects_malformed_chunked_body(tmp_path, framed) -> None:
+    forwarded: dict[str, object] = {}
+
+    def fake_forward(method, url, headers, body, timeout):
+        forwarded["called"] = True
+        return UpstreamResponse(200, {"Content-Type": "application/json"}, b"{}")
+
+    audit_file = tmp_path / "audit.jsonl"
+    with AuditLog(audit_file) as log:
+        handler_cls = make_handler(ProxyConfig.build(audit=log), fake_forward)
+        status, _wfile, _sent = _drive_handle(
+            handler_cls,
+            command="POST",
+            path="/v1/messages",
+            body=framed,
+            headers=[
+                ("Content-Type", "application/json"),
+                ("Transfer-Encoding", "chunked"),
+            ],
+        )
+
+    assert status == 400
+    assert "called" not in forwarded
+    assert list(read_entries(audit_file)) == []
+
+
+def test_gateway_rejects_unsupported_transfer_coding(tmp_path) -> None:
+    forwarded: dict[str, object] = {}
+
+    def fake_forward(method, url, headers, body, timeout):
+        forwarded["called"] = True
+        return UpstreamResponse(200, {"Content-Type": "application/json"}, b"{}")
+
+    audit_file = tmp_path / "audit.jsonl"
+    with AuditLog(audit_file) as log:
+        handler_cls = make_handler(ProxyConfig.build(audit=log), fake_forward)
+        status, _wfile, _sent = _drive_handle(
+            handler_cls,
+            command="POST",
+            path="/v1/messages",
+            body=b"anything",
+            headers=[
+                ("Content-Type", "application/json"),
+                ("Transfer-Encoding", "gzip"),
+            ],
+        )
+
+    assert status == 501
+    assert "called" not in forwarded
+    assert list(read_entries(audit_file)) == []
+
+
+class _CaptureUpstream(_SilentHandler):
+    """Upstream that records the request body framing it actually received."""
+
+    received: dict[str, object] = {}
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length else b""
+        _CaptureUpstream.received = {
+            "body": body,
+            "content_length": length,
+            "transfer_encoding": self.headers.get("Transfer-Encoding"),
+        }
+        payload = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+@contextlib.contextmanager
+def _running_proxy(config: ProxyConfig):
+    """Start a real RedactingProxyServer on a free port; yield its address."""
+    server = RedactingProxyServer(config, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.address
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_gateway_chunked_request_reaches_upstream_masked_end_to_end() -> None:
+    """A real chunked client POST is decoded, masked, re-framed and delivered."""
+    import httpx
+
+    payload = json.dumps(
+        {"messages": [{"content": f"id={ID_CARD}"}]}
+    ).encode("utf-8")
+    with _local_server(_CaptureUpstream) as base:
+        with _running_proxy(ProxyConfig.build(upstream=base)) as (host, port):
+            response = httpx.post(
+                f"http://{host}:{port}/v1/messages",
+                content=iter([payload]),  # httpx frames this as chunked
+                headers={"Content-Type": "application/json"},
+                timeout=10.0,
+            )
+        received = _CaptureUpstream.received
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    # the upstream received the masked body, re-framed with a Content-Length.
+    assert received["transfer_encoding"] is None
+    assert received["content_length"] == len(received["body"])
+    assert ID_CARD.encode() not in received["body"]
+    assert b"1101**********8515" in received["body"]
+
+
+# --------------------------------------------------------------------------- #
+# v0.11.0 — fix-audit-torn-tail-merges-next-record.
+#
+# AuditLog opened in append mode without inspecting the tail and wrote the body
+# and its "\n" as two calls. A torn tail fused the next record onto the previous
+# line, and read_entries dropped the whole line — destroying both records.
+# --------------------------------------------------------------------------- #
+
+
+class _RecordingStream:
+    """In-memory write recorder for the audit single-write contract."""
+
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+
+    def write(self, data: str) -> int:
+        self.parts.append(data)
+        return len(data)
+
+    def flush(self) -> None:
+        return
+
+
+def _audit_entry(detector_type: str = "id_card") -> AuditEntry:
+    redaction = next(
+        r for r in redact_text(SNIPPET).redactions if r.type == detector_type
+    )
+    return build_entry(redaction, file="leaky.py")
+
+
+def test_audit_log_repairs_torn_tail_before_appending(tmp_path) -> None:
+    audit_file = tmp_path / "audit.jsonl"
+    first = _audit_entry("id_card")
+    audit_file.write_text(first.to_json(), encoding="utf-8")  # no trailing newline
+    assert not audit_file.read_text(encoding="utf-8").endswith("\n")
+
+    with AuditLog(audit_file) as log:
+        log.append(_audit_entry("phone"))
+
+    lines = audit_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    parsed = [json.loads(line) for line in lines]  # no fused "Extra data" line
+    assert [obj["type"] for obj in parsed] == ["id_card", "phone"]
+    assert len(list(read_entries(audit_file))) == 2
+
+    runner = CliRunner()
+    report = runner.invoke(cli, ["report", "--audit", str(audit_file)])
+    assert report.exit_code == 0
+    assert "2 field(s) redacted across 1 source(s)" in report.stdout
+
+
+def test_audit_log_keeps_new_record_separate_from_truncated_fragment(tmp_path) -> None:
+    audit_file = tmp_path / "audit.jsonl"
+    audit_file.write_text('{"schema":1,"ts":"2026-01-01T00:00:0', encoding="utf-8")
+    with AuditLog(audit_file) as log:
+        log.append(_audit_entry())
+    lines = audit_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(lines[0])
+    assert json.loads(lines[1])["type"] == "id_card"
+    entries = list(read_entries(audit_file))
+    assert len(entries) == 1  # the new record survives, the fragment is not fused
+
+
+def test_audit_log_newline_terminated_file_control_unchanged(tmp_path) -> None:
+    audit_file = tmp_path / "audit.jsonl"
+    audit_file.write_text(_audit_entry("id_card").to_json() + "\n", encoding="utf-8")
+    with AuditLog(audit_file) as log:
+        log.append(_audit_entry("phone"))
+    assert len(audit_file.read_text(encoding="utf-8").splitlines()) == 2
+    assert len(list(read_entries(audit_file))) == 2
+
+
+def test_audit_append_writes_record_and_terminator_in_one_call() -> None:
+    stream = _RecordingStream()
+    log = AuditLog(stream=stream)
+    entry = _audit_entry()
+    log.append(entry)
+    log.append(entry)
+    assert len(stream.parts) == 2
+    for part in stream.parts:
+        assert part == entry.to_json() + "\n"  # body + terminator, never split
+        assert part.count("\n") == 1
+
+
+# --------------------------------------------------------------------------- #
+# v0.11.0 — fix-sse-upstream-failure-reported-complete.
+#
+# The streaming path's finally unconditionally wrote the chunked terminator, so
+# a truncated upstream SSE body was delivered as a framing-complete 200.
+# --------------------------------------------------------------------------- #
+
+
+def _raw_post(host: str, port: int, path: str, body: bytes) -> bytes:
+    """Send one HTTP/1.1 POST and read the raw response wire until EOF."""
+    request = (
+        f"POST {path} HTTP/1.1\r\n"
+        f"Host: {host}:{port}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection((host, port), timeout=10.0) as sock:
+        sock.sendall(request)
+        wire = bytearray()
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            wire += data
+    return bytes(wire)
+
+
+class _StallingSSEUpstream(_SilentHandler):
+    """Writes one partial SSE event, then stalls past the proxy timeout."""
+
+    def do_POST(self):
+        self._drain_request()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(b'data: {"delta":"par"}\n\n')
+        self.wfile.flush()
+        time.sleep(1.2)
+
+
+class _TruncatedChunkedSSEUpstream(_SilentHandler):
+    """Announces chunked framing, then closes without a chunk or terminator."""
+
+    def do_POST(self):
+        self._drain_request()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+
+
+class _SlowHeadersUpstream(_SilentHandler):
+    def do_POST(self):
+        self._drain_request()
+        time.sleep(0.8)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+
+def test_gateway_does_not_terminate_a_stalled_sse_stream() -> None:
+    body = json.dumps({"stream": True}).encode("utf-8")
+    with _local_server(_StallingSSEUpstream) as base:
+        with _running_proxy(
+            ProxyConfig.build(upstream=base, upstream_timeout=0.25)
+        ) as (host, port):
+            wire = _raw_post(host, port, "/v1/messages", body)
+
+    head, _, streamed = wire.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200")
+    assert b'"delta":"par"' in streamed  # the partial event did reach the client
+    assert not streamed.endswith(b"0\r\n\r\n")  # but the message is incomplete
+
+
+def test_gateway_truncated_sse_read_raises_incomplete_read() -> None:
+    body = json.dumps({"stream": True}).encode("utf-8")
+    with _local_server(_StallingSSEUpstream) as base:
+        with _running_proxy(
+            ProxyConfig.build(upstream=base, upstream_timeout=0.25)
+        ) as (host, port):
+            conn = http.client.HTTPConnection(host, port, timeout=10.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                assert response.status == 200
+                with pytest.raises(http.client.IncompleteRead):
+                    response.read()
+            finally:
+                conn.close()
+
+
+def test_gateway_does_not_terminate_a_closed_empty_sse_stream() -> None:
+    body = json.dumps({"stream": True}).encode("utf-8")
+    with _local_server(_TruncatedChunkedSSEUpstream) as base:
+        with _running_proxy(
+            ProxyConfig.build(upstream=base, upstream_timeout=1.0)
+        ) as (host, port):
+            wire = _raw_post(host, port, "/v1/messages", body)
+
+    head, _, streamed = wire.partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 200")
+    assert streamed == b"" or not streamed.endswith(b"0\r\n\r\n")
+
+
+def test_gateway_complete_sse_still_terminates_normally() -> None:
+    """Positive control: a complete upstream stream ends with 0\\r\\n\\r\\n."""
+    body = json.dumps({"stream": True}).encode("utf-8")
+    with _local_server(_SSEUpstream) as base:
+        with _running_proxy(ProxyConfig.build(upstream=base)) as (host, port):
+            conn = http.client.HTTPConnection(host, port, timeout=10.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/v1/messages",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                response = conn.getresponse()
+                assert response.status == 200
+                assert response.read() == SSE_EVENTS
+            finally:
+                conn.close()
+
+
+def test_gateway_upstream_timeout_before_headers_still_502() -> None:
+    body = json.dumps({"stream": True}).encode("utf-8")
+    with _local_server(_SlowHeadersUpstream) as base:
+        with _running_proxy(
+            ProxyConfig.build(upstream=base, upstream_timeout=0.2)
+        ) as (host, port):
+            wire = _raw_post(host, port, "/v1/messages", body)
+    assert wire.startswith(b"HTTP/1.1 502")
+
+
+# --------------------------------------------------------------------------- #
+# v0.11.0 — fix-unknown-checksum-label-silently-ungated.
+#
+# _coerce_custom_patterns stored any checksum string and the recognizer dispatch
+# silently fell back to a regex-only recognizer, dropping the user's gate.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("label", ["ID_CARD", "luhn"])
+def test_unknown_checksum_label_rejected_at_load_and_cli(tmp_path, label) -> None:
+    rules = _write_rules(
+        tmp_path,
+        "bad-checksum.yaml",
+        "custom_patterns:\n"
+        "  - type: employee_ref\n"
+        "    pattern: 'REF-\\d{12}'\n"
+        f"    checksum: {label}\n"
+        "    confidence: 0.9\n",
+    )
+    with pytest.raises(RulesError) as excinfo:
+        load_ruleset(rules)
+    message = str(excinfo.value)
+    assert "checksum" in message
+    assert "id_card" in message and "bank_card" in message and "uscc" in message
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["mask", "--rules", str(rules)], input="ref=REF-000000000000"
+    )
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "Traceback" not in result.output
+    error_lines = [line for line in result.stderr.splitlines() if "error:" in line]
+    assert len(error_lines) == 1
+    assert "checksum" in error_lines[0]
+
+
+def test_known_checksum_label_still_gates(tmp_path) -> None:
+    rules = _write_rules(
+        tmp_path,
+        "known-checksum.yaml",
+        "custom_patterns:\n"
+        "  - type: employee_ref\n"
+        "    pattern: 'REF-\\d{12}'\n"
+        "    checksum: id_card\n"
+        "    confidence: 0.9\n",
+    )
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["mask", "--rules", str(rules)], input="ref=REF-000000000000"
+    )
+    assert result.exit_code == 0
+    assert result.stdout == "ref=REF-000000000000"  # gate rejected the candidate
+    assert "masked 0 field(s)" in result.stderr
+
+
+def test_known_checksum_label_on_isolated_18_digit_still_gates(tmp_path) -> None:
+    rules = _write_rules(
+        tmp_path,
+        "known-checksum-18.yaml",
+        "detectors:\n"
+        "  id_card: {enabled: false}\n"
+        "  phone: {enabled: false}\n"
+        "  bank_card: {enabled: false}\n"
+        "  uscc: {enabled: false}\n"
+        "  intranet_domain: {enabled: false}\n"
+        "custom_patterns:\n"
+        "  - type: ref18\n"
+        "    pattern: 'REF-\\d{18}'\n"
+        "    checksum: id_card\n"
+        "    confidence: 0.9\n",
+    )
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["mask", "--rules", str(rules)], input="REF-111111111111111111"
+    )
+    assert result.exit_code == 0
+    assert result.stdout == "REF-111111111111111111"
+    assert "masked 0 field(s)" in result.stderr
+
+
+def test_custom_pattern_without_checksum_still_masks(tmp_path) -> None:
+    rules = _write_rules(
+        tmp_path,
+        "no-checksum.yaml",
+        "custom_patterns:\n"
+        "  - type: employee_ref\n"
+        "    pattern: 'REF-\\d{12}'\n"
+        "    confidence: 0.9\n",
+    )
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["mask", "--rules", str(rules)], input="ref=REF-000000000000"
+    )
+    assert result.exit_code == 0
+    assert result.stdout == "ref=REF-********0000"
+    assert "masked 1 field(s)" in result.stderr
+
+
+def test_checksum_label_set_has_a_single_source() -> None:
+    # The loader validates against CHECKSUM_LABELS and the recognizer dispatch
+    # indexes its validator map by the same labels; keep them in lockstep.
+    assert tuple(_CHECKSUM_VALIDATORS) == CHECKSUM_LABELS
+
+
+# --------------------------------------------------------------------------- #
+# v0.11.0 — fix-scan-undecodable-file-reported-clean.
+#
+# scan decoded every file as UTF-8-with-replacement. A UTF-16 file's
+# interleaved NULs made every recognizer miss, and scan still printed
+# "no CN-PII detected" and exited 0 — a false all-clear on the CI gate.
+# --------------------------------------------------------------------------- #
+
+
+def test_scan_decodes_utf16_bom_files_and_finds_pii(tmp_path) -> None:
+    text = f"id={ID_CARD}\nphone={PHONE}\n"
+    fixtures = {
+        "le.py": text.encode("utf-16"),  # LE + BOM
+        "be.py": codecs.BOM_UTF16_BE + text.encode("utf-16-be"),
+    }
+    runner = CliRunner()
+    for name, data in fixtures.items():
+        path = tmp_path / name
+        path.write_bytes(data)
+
+        as_json = runner.invoke(cli, ["scan", "--json", str(path)])
+        assert as_json.exit_code == 1, name
+        records = [json.loads(line) for line in as_json.stdout.splitlines()]
+        assert [r["type"] for r in records] == ["id_card", "phone"], name
+
+        plain = runner.invoke(cli, ["scan", str(path)])
+        assert plain.exit_code == 1, name
+        assert "no CN-PII detected" not in plain.stdout
+        assert "id_card" in plain.stdout
+
+
+def test_scan_reports_decoding_loss_instead_of_a_clean_verdict(tmp_path) -> None:
+    path = tmp_path / "bomless16.txt"
+    path.write_bytes(f"id={ID_CARD}\n".encode("utf-16-le"))  # no BOM
+    runner = CliRunner()
+
+    plain = runner.invoke(cli, ["scan", str(path)])
+    assert plain.exit_code == 3
+    assert "no CN-PII detected" not in plain.stdout
+    assert str(path) in plain.stderr
+    assert "warning" in plain.stderr.lower()
+
+    as_json = runner.invoke(cli, ["scan", "--json", str(path)])
+    assert as_json.exit_code == 3
+    assert as_json.stdout == ""
+    assert str(path) in as_json.stderr
+
+
+def test_scan_clean_utf8_and_gbk_controls_unchanged(tmp_path) -> None:
+    clean = tmp_path / "clean.txt"
+    clean.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    runner = CliRunner()
+    result = runner.invoke(cli, ["scan", str(clean)])
+    assert result.exit_code == 0
+    assert "no CN-PII detected" in result.stdout
+
+    gbk = tmp_path / "gbk.txt"
+    gbk.write_bytes(f"# 客户资料\nid={ID_CARD}\nphone={PHONE}\n".encode("gbk"))
+    result = runner.invoke(cli, ["scan", "--json", str(gbk)])
+    assert result.exit_code == 1
+    assert len(result.stdout.splitlines()) == 2
+
+
+def test_scan_mixed_hit_and_undecodable_file_exits_one(tmp_path) -> None:
+    hit = tmp_path / "hit.py"
+    hit.write_text(f'id = "{ID_CARD}"\n', encoding="utf-8")
+    lossy = tmp_path / "lossy.txt"
+    lossy.write_bytes(f"id={ID_CARD}\n".encode("utf-16-le"))
+    runner = CliRunner()
+    result = runner.invoke(cli, ["scan", "--json", str(hit), str(lossy)])
+    assert result.exit_code == 1  # hit precedence over the decoding-loss exit
+    assert len(result.stdout.splitlines()) == 1
+    assert "warning" in result.stderr.lower()
